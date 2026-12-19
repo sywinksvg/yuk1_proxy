@@ -26,7 +26,7 @@
   },
 
   "带环境变量": {
-    "_说明": "常用 env：数据目录 / 上游代理 / 直连兜底开关 / nps 高级源（默认关）",
+    "_说明": "常用 env：数据目录 / 上游代理 / 直连兜底开关 / nps 主源（默认开，设 0 关）",
     "mcpServers": {
       "yuk1_proxy": {
         "command": "uv",
@@ -35,7 +35,7 @@
           "YUK1_PROXY_DATA": "D:\\yuk1_proxy-data",
           "YUK1_PROXY_UPSTREAM": "http://127.0.0.1:7890",
           "YUK1_PROXY_ALLOW_DIRECT": "1",
-          "YUK1_PROXY_ENABLE_NPS": "0"
+          "YUK1_PROXY_ENABLE_NPS": "1"
         }
       }
     }

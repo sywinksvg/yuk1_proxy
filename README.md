@@ -1,4 +1,4 @@
-# yuk1_proxy v1.1
+# yuk1_proxy v1.2
 
 一个**给 AI Agent 用的代理池**：把「换 IP 出网」这件事做成 MCP 工具，模型可以自己调。
 自带存活自愈、WAF 感知轮转、被封一键换出口，并提供本地统一出口入口供 `curl` 直接使用。
@@ -69,7 +69,7 @@ yuk1_proxy/
 | `yuk1_fetch(url, ...)` | 经池出枪（WAF 拦截自动换出口；同目标复用上次可用出口） |
 | `yuk1_escape(url, ...)` | **被封一键换出口**，返回各阶段 trace |
 | `yuk1_serve(action)` | 管理本地统一入口（status / start / restart） |
-| `yuk1_nps_harvest(...)` | 高级可选源（默认关闭，见下） |
+| `yuk1_nps_harvest(...)` | **主源**采集（默认开启，见下） |
 
 ## 环境变量
 
@@ -78,7 +78,7 @@ yuk1_proxy/
 | `YUK1_PROXY_DATA` | 数据目录（池文件 / 缓存 / 元数据） | `~/.yuk1_proxy/data` |
 | `YUK1_PROXY_UPSTREAM` | 本地上游代理（GitHub 类源用，如 `http://127.0.0.1:7890`） | 自动探测常见端口 |
 | `YUK1_PROXY_ALLOW_DIRECT` | 池空时是否允许**直连兜底**；置 `0` → 回 502，绝不漏本机 IP | `1` |
-| `YUK1_PROXY_ENABLE_NPS` | 启用 nps 采集源（高级，见下） | 空（关闭） |
+| `YUK1_PROXY_ENABLE_NPS` | 启用 nps 主源采集（默认开启；设 `0` 关闭） | `1` |
 | `YUK1_PROXY_FOFA_Q` | `fofa_q.py` 路径（nps 源需要，**本包不含**） | 与脚本同目录 |
 
 ## 统一入口怎么判断「到底走没走代理」
@@ -93,17 +93,20 @@ curl -sv -x http://127.0.0.1:10001 https://example.com 2>&1 | grep -i x-yuk1-egr
 
 也可以访问显 IP 的页面比对：`curl -x http://127.0.0.1:10001 https://api.ipify.org`。
 
-## 关于「nps 源」（默认关闭，请自行判断）
+## 关于「nps 源」（主源，默认开启）
 
-工具包内含一个**可选**的额外代理来源：利用 nps（ehang-io 内网穿透）默认配置的认证缺陷
+工具包内含一个 nps 代理来源（作为主源）：利用 nps（ehang-io 内网穿透）默认配置的认证缺陷
 （CVE-2022-40494，官方版本未修复）从其管理面板枚举 socks5 隧道作为代理出口。
 
-- **默认关闭**（环境变量 `YUK1_PROXY_ENABLE_NPS=1` 才启用），需要额外的 FOFA 账号配置；
-- **依赖未随包分发**：启用还需自备 `fofa_q.py`（负责把 FOFA 查询落到本地 JSON），
+- **默认开启**（环境变量 `YUK1_PROXY_ENABLE_NPS=0` 可关闭）；主源优先级：`paid.txt` > nps > 公开源，
+  `fetch` 刷新公开源时不会冲掉 nps 条目；
+- **依赖未随包分发**：需要自备 `fofa_q.py`（负责把 FOFA 查询落到本地 JSON），
   用 `YUK1_PROXY_FOFA_Q` 指向它；没有它时该源不可用，其余功能不受影响；
+- 调用 `yuk1_nps_harvest(probe=300, skip_fofa=True)`：有候选缓存（`nps_fofa_*.json`，30 天有效）
+  时直接复用，没有缓存时自动走一次 FOFA 拉取（`fofa_size` 默认 3000，可调小省额度）；
 - 该功能的性质是**使用他人服务器的资源**：面板流量计数会变化、连接元数据对 nps 控制者可见；
 - **仅在你有明确授权的安全研究场景自行启用**，使用后果自负；
-- 不开启时，工具包是一个纯净的公开代理池，功能完全正常。
+- 设 `YUK1_PROXY_ENABLE_NPS=0` 关闭后，工具包是一个纯净的公开代理池，功能完全正常。
 
 ## 代理纪律（重要）
 
